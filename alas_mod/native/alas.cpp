@@ -423,4 +423,6 @@ static void alas_on_load() {
     p_class_get_type = (il2cpp_class_get_type_t)dlsym(h, "il2cpp_class_get_type");
     p_type_get_object = (il2cpp_type_get_object_t)dlsym(h, "il2cpp_type_get_object");
     LOGI("ALAS lib loaded, il2cpp resolved");
+    // auto-start worker thread so no smali-side call is needed
+    alas_start();
 }
