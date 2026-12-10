@@ -35,6 +35,15 @@ typedef void* (*il2cpp_string_new_t)(const char*);
 typedef void* (*il2cpp_class_get_type_t)(void*);
 typedef void* (*il2cpp_type_get_object_t)(void*);
 typedef void* (*il2cpp_object_new_t)(void*);
+
+// ---- ARCHITECTURE NOTE (learned the hard way) ----
+// This game's protection hooks il2cpp exports and ABORTS THE GAME when they
+// are called from a thread that didn't run il2cpp_init (foreign thread):
+// worker-thread domain_get -> our SIGSEGV handler catches it, but the
+// protection has already poisoned state -> il2cpp_init aborts 3s later.
+// Therefore: NO dedicated worker thread. All il2cpp work is posted to the
+// Android MAIN thread (the same thread that ran il2cpp_init and is a
+// legitimate attached il2cpp thread) via Handler.postDelayed from Boot.smali.
 typedef void* (*il2cpp_array_new_t)(void*, unsigned long);
 
 static il2cpp_domain_get_t p_domain_get;
@@ -209,6 +218,8 @@ struct ClassCache {
 
 static ClassCache g_cache;
 
+// ZERO-CALL leftover removed: CaptureRuntimeViaClass no longer needed (main-thread mode)
+
 static bool InitClasses() {
     if (g_cache.ok) return true;
     if (!p_domain_get()) return false;
@@ -368,36 +379,30 @@ static void alas_segv_handler(int) {
 #define RISKY_CRASHED(name) crashed_##name
 #define RISKY_LOG_CRASH(name) LOGE("ALAS crash caught in " name ", aborting operation")
 
-static void* WorkerMain(void*) {
-    LOGI("ALAS worker started");
+// ---- main-thread tick state machine ----
+// Called from Java (Boot.tick) on the Android MAIN thread = the same thread
+// that ran il2cpp_init, so the protection treats us as a legitimate il2cpp
+// thread. Any caught crash permanently disables ALAS (g_broken) - never
+// retry, retries poison the runtime and kill the game.
+static volatile sig_atomic_t g_broken = 0;
+static int g_phase = 0;              // 0=wait il2cpp, 1=grace, 2=active
+static int g_grace = 0;
 
-    // crash containment: any SIGSEGV/SIGBUS in this thread is caught, logged,
-    // and kills only the worker - the game keeps running
-    signal(SIGSEGV, alas_segv_handler);
-    signal(SIGBUS, alas_segv_handler);
-
-    // Phase 1: wait until Unity itself has loaded libil2cpp (never dlopen early).
-    // dlsym(RTLD_DEFAULT) fails when Unity loads libil2cpp without RTLD_GLOBAL,
-    // so poll /proc/self/maps instead.
-    int waited = 0;
-    bool il2cpp_loaded = false;
-    while (g_running) {
-        FILE* f = fopen("/proc/self/maps", "r");
-        if (f) {
-            char line[512];
-            while (fgets(line, sizeof(line), f)) {
-                if (strstr(line, "libil2cpp.so")) { il2cpp_loaded = true; break; }
-            }
-            fclose(f);
-        }
-        if (il2cpp_loaded) break;
-        if (++waited > 300) { LOGE("libil2cpp never appeared, exit"); return nullptr; }
-        sleep(1);
+static bool LibInMaps(const char* needle) {
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) return false;
+    char line[512];
+    bool found = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, needle)) { found = true; break; }
     }
-    LOGI("ALAS detected libil2cpp loaded, resolving symbols");
-    // resolve all il2cpp symbols from the game's own loaded copy (guarded)
+    fclose(f);
+    return found;
+}
+
+static bool ResolveSymbols() {
     RISKY_BEGIN(symres)
-    void* h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_LAZY); // no-op ref if already loaded
+    void* h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_LAZY);
     if (h) {
         p_domain_get = (il2cpp_domain_get_t)dlsym(h, "il2cpp_domain_get");
         p_thread_attach = (il2cpp_thread_attach_t)dlsym(h, "il2cpp_thread_attach");
@@ -413,82 +418,84 @@ static void* WorkerMain(void*) {
         p_type_get_object = (il2cpp_type_get_object_t)dlsym(h, "il2cpp_type_get_object");
     }
     RISKY_END(symres)
-    if (crashed_symres) { LOGE("dlopen/dlsym crashed, exit"); return nullptr; }
-    if (!p_domain_get || !p_runtime_invoke) { LOGE("il2cpp symbols missing, exit"); return nullptr; }
+    if (RISKY_CRASHED(symres)) { LOGE("dlopen/dlsym crashed, ALAS disabled"); return false; }
+    if (!p_domain_get || !p_runtime_invoke) { LOGE("il2cpp symbols missing, ALAS disabled"); return false; }
     LOGI("ALAS il2cpp symbols resolved");
+    return true;
+}
 
-    // Phase 2: wait until the runtime is actually initialized (domain != null)
-    waited = 0;
-    bool domain_ok = false;
-    while (g_running && waited < 300) {
-        void* dom = nullptr;
-        RISKY_BEGIN(domain_get)
-        dom = p_domain_get();
-        RISKY_END(domain_get)
-        if (RISKY_CRASHED(domain_get)) { LOGE("domain_get crashed - protection may be hostile, exit"); return nullptr; }
-        if (dom) { domain_ok = true; break; }
-        sleep(1); waited++;
+extern "C" JNIEXPORT void JNICALL
+Java_com_alas_Boot_nativeTick(JNIEnv*, jclass) {
+    if (g_broken || !g_running) return;
+    static int click_times[64] = {0};
+    static int click_idx = 0;
+
+    if (g_phase == 0) {
+        // wait for Unity to load libil2cpp AND map global-metadata
+        if (!LibInMaps("libil2cpp.so")) return;
+        if (!LibInMaps("global-metadata.dat")) return;
+        LOGI("ALAS: il2cpp + metadata mapped, grace period starts");
+        g_phase = 1; g_grace = 0;
+        return;
     }
-    if (!domain_ok) { LOGE("il2cpp domain not ready, exit"); return nullptr; }
-    LOGI("ALAS il2cpp domain ready, attaching");
+    if (g_phase == 1) {
+        // let il2cpp_init finish (it registers assemblies during this window)
+        if (++g_grace < 15) return;
+        if (!ResolveSymbols()) { g_broken = 1; return; }
+        g_phase = 2;
+        LOGI("ALAS entering active phase (main thread)");
+        // fallthrough to first scan attempt
+    }
 
-    // Phase 3: attach and verify we can talk to the runtime
-    void* att = nullptr;
-    RISKY_BEGIN(attach)
-    att = p_thread_attach(p_domain_get());
-    RISKY_END(attach)
-    if (RISKY_CRASHED(attach) || !att) { LOGE("thread attach failed/crashed, exit"); return nullptr; }
-    LOGI("ALAS attached to il2cpp domain");
-
-    while (g_running) {
-        if (g_enabled && InitClasses()) {
-            static bool logged_ready = false;
-            if (!logged_ready) {
-                LOGI("ALAS ready: btn=%s txt=%s", "resolved", g_cache.txtCls ? "yes" : "no-text-class");
-                logged_ready = true;
-            }
-            // anti popup-storm: if we clicked too many times in the last 10s,
-            // take a longer pause (prevents endless oil-shortage / ad popups)
-            static int click_times[64] = {0};
-            static int click_idx = 0;
-            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-            long now_s = ts.tv_sec;
-            int recent = 0;
-            for (int i = 0; i < 64; i++)
-                if (click_times[i] && now_s - click_times[i] < 10) recent++;
-            if (recent >= 12) {
-                LOGW("ALAS: click rate limit (%d in 10s), pausing 8s", recent);
-                memset(click_times, 0, sizeof(click_times));
-                usleep(8000000);
-                continue;
-            }
-            bool clicked = false;
-            RISKY_BEGIN(scan)
-            clicked = ScanAndClick();
-            RISKY_END(scan)
-            if (RISKY_CRASHED(scan)) RISKY_LOG_CRASH("ScanAndClick");
-            if (!RISKY_CRASHED(scan) && clicked) {
-                click_times[click_idx] = now_s;
-                click_idx = (click_idx + 1) % 64;
-            }
-        }
+    // phase 2: active scanning
+    if (!g_enabled) { ReloadConfigIfChanged(); return; }
+    if (!InitClasses()) { ReloadConfigIfChanged(); return; }
+    static bool logged_ready = false;
+    if (!logged_ready) {
+        LOGI("ALAS ready: btn=%s txt=%s", "resolved", g_cache.txtCls ? "yes" : "no-text-class");
+        logged_ready = true;
+    }
+    // anti popup-storm
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    long now_s = ts.tv_sec;
+    int recent = 0;
+    for (int i = 0; i < 64; i++)
+        if (click_times[i] && now_s - click_times[i] < 10) recent++;
+    if (recent >= 12) {
+        LOGW("ALAS: click rate limit (%d in 10s), pausing", recent);
+        memset(click_times, 0, sizeof(click_times));
         ReloadConfigIfChanged();
-        usleep(g_cfg.interval_ms * 1000);
+        return;
     }
-    LOGI("ALAS worker exited");
+    bool clicked = false;
+    RISKY_BEGIN(scan)
+    clicked = ScanAndClick();
+    RISKY_END(scan)
+    if (RISKY_CRASHED(scan)) {
+        LOGE("ALAS crash caught in ScanAndClick - permanently disabling (retry would kill game)");
+        g_broken = 1;
+        return;
+    }
+    if (clicked) {
+        click_times[click_idx] = now_s;
+        click_idx = (click_idx + 1) % 64;
+    }
+    ReloadConfigIfChanged();
+}
+
+static void* WorkerMain(void*) {
+    (void)WorkerMain; // removed: worker threads are fatal on this protected game
     return nullptr;
 }
 
 // ---------------- JNI entry ----------------
 extern "C" JNIEXPORT void JNICALL
 Java_com_alas_Boot_nativeStart(JNIEnv*, jclass) {
-    if (g_running) return;
-    ApplyConfig(ReadConfigFile());
     g_running = true;
-    pthread_t tid;
-    pthread_create(&tid, nullptr, WorkerMain, nullptr);
-    pthread_detach(tid);
-    LOGI("ALAS native started");
+    ApplyConfig(ReadConfigFile());
+    signal(SIGSEGV, alas_segv_handler);
+    signal(SIGBUS, alas_segv_handler);
+    LOGI("ALAS native started (main-thread tick mode)");
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -504,19 +511,16 @@ Java_com_alas_Boot_nativeSetEnabled(JNIEnv*, jclass, jboolean en) {
 // plain C entry for non-JNI startup fallback
 extern "C" __attribute__((visibility("default")))
 void alas_start() {
-    if (g_running) return;
-    ApplyConfig(ReadConfigFile());
     g_running = true;
-    pthread_t tid;
-    pthread_create(&tid, nullptr, WorkerMain, nullptr);
-    pthread_detach(tid);
+    ApplyConfig(ReadConfigFile());
 }
 
 // resolve il2cpp exports on load — DEFERRED: must not dlopen libil2cpp before
 // Unity initializes it (early dlopen + thread_attach on an uninitialized
-// runtime corrupts the stack and crash-loops the game)
+// runtime corrupts the stack and crash-loops the game).
+// The scan itself is driven by Java main-thread ticks (Boot.tick -> nativeTick).
 __attribute__((constructor))
 static void alas_on_load() {
-    LOGI("ALAS lib loaded (il2cpp resolution deferred to worker)");
+    LOGI("ALAS lib loaded (main-thread tick mode)");
     alas_start();
 }
