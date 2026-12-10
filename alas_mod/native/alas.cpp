@@ -52,6 +52,7 @@ static std::atomic<bool> g_enabled{true};
 // ---------------- config ----------------
 struct Config {
     bool enabled = true;
+    bool debug = false;
     long interval_ms = 700;
     std::vector<std::string> texts{"再次出击", "确认", "继续"};
 } g_cfg;
@@ -92,6 +93,7 @@ static void ApplyConfig(const std::string& raw) {
         if (eq == std::string::npos) continue;
         std::string k = line.substr(0, eq), v = line.substr(eq + 1);
         if (k == "enabled") g_cfg.enabled = (v == "1" || v == "true");
+        else if (k == "debug") g_cfg.debug = (v == "1" || v == "true");
         else if (k == "interval") g_cfg.interval_ms = atol(v.c_str());
         else if (k == "texts") {
             g_cfg.texts.clear();
@@ -321,12 +323,16 @@ static void ScanAndClick() {
         }
 
         if (!text.empty() && MatchText(text)) {
-            LOGI("ALAS: clicking button '%s' (text='%s')", objName.c_str(), text.c_str());
+            LOGI("ALAS: clicking '%s' (text='%s')", objName.c_str(), text.c_str());
             void* ev = Invoke(g_cache.m_get_onClick, btn, nullptr);
             if (ev) {
                 Invoke(g_cache.m_unityEventInvoke, ev, nullptr);
                 return; // one click per scan
             }
+        } else if (g_cfg.debug && !text.empty()) {
+            // debug mode: log visible button texts to help tuning
+            static int dbg_count = 0;
+            if (dbg_count < 30) { LOGI("ALAS dbg: btn '%s' text='%s'", objName.c_str(), text.c_str()); dbg_count++; }
         }
     }
 }
