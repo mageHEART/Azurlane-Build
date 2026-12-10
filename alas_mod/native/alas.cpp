@@ -12,10 +12,12 @@
 #include <cstdio>
 #include <atomic>
 #include <sys/stat.h>
+#include <ctime>
 
 #define LOG_TAG "ALAS"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
 // ---- il2cpp API signatures ----
 typedef void* (*il2cpp_domain_get_t)();
@@ -267,12 +269,12 @@ static bool InitClasses() {
 }
 
 // iterate all loaded Buttons, click matched ones
-static void ScanAndClick() {
+static bool ScanAndClick() {
     void* btnTypeObj = p_type_get_object(p_class_get_type(g_cache.btnCls));
-    if (!btnTypeObj) return;
+    if (!btnTypeObj) return false;
     void* args[1] = { btnTypeObj };
     void* arr = Invoke(g_cache.m_findObjectsOfType, nullptr, args);
-    if (!arr) return;
+    if (!arr) return false;
     // Il2CppArray: header 0x20, max_length at 0x18, data at 0x20 (64-bit)
     size_t count = *(size_t*)((char*)arr + 0x18);
     void** items = (void**)((char*)arr + 0x20);
@@ -335,7 +337,7 @@ static void ScanAndClick() {
             void* ev = Invoke(g_cache.m_get_onClick, btn, nullptr);
             if (ev) {
                 Invoke(g_cache.m_unityEventInvoke, ev, nullptr);
-                return; // one click per scan
+                return true; // one click per scan
             }
         } else if (g_cfg.debug && !text.empty()) {
             // debug mode: log visible button texts to help tuning
@@ -343,6 +345,7 @@ static void ScanAndClick() {
             if (dbg_count < 30) { LOGI("ALAS dbg: btn '%s' text='%s'", objName.c_str(), text.c_str()); dbg_count++; }
         }
     }
+    return false;
 }
 
 static void* WorkerMain(void*) {
@@ -363,7 +366,25 @@ static void* WorkerMain(void*) {
                 LOGI("ALAS ready: btn=%s txt=%s", "resolved", g_cache.txtCls ? "yes" : "no-text-class");
                 logged_ready = true;
             }
-            ScanAndClick();
+            // anti popup-storm: if we clicked too many times in the last 10s,
+            // take a longer pause (prevents endless oil-shortage / ad popups)
+            static int click_times[64] = {0};
+            static int click_idx = 0;
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            long now_s = ts.tv_sec;
+            int recent = 0;
+            for (int i = 0; i < 64; i++)
+                if (click_times[i] && now_s - click_times[i] < 10) recent++;
+            if (recent >= 12) {
+                LOGW("ALAS: click rate limit (%d in 10s), pausing 8s", recent);
+                memset(click_times, 0, sizeof(click_times));
+                usleep(8000000);
+                continue;
+            }
+            if (ScanAndClick()) {
+                click_times[click_idx] = now_s;
+                click_idx = (click_idx + 1) % 64;
+            }
         }
         ReloadConfigIfChanged();
         usleep(g_cfg.interval_ms * 1000);
