@@ -6,10 +6,16 @@
 # static fields
 .field private static started:Z
 
+.field public static alasEnabled:Z
+
 
 # direct methods
 .method static constructor <clinit>()V
-    .locals 0
+    .locals 1
+
+    const/4 v0, 0x1
+
+    sput-boolean v0, Lcom/alas/Boot;->alasEnabled:Z
 
     return-void
 .end method
@@ -20,6 +26,9 @@
     invoke-direct {p0}, Ljava/lang/Object;-><init>()V
 
     return-void
+.end method
+
+.method public static native nativeSetEnabled(Z)V
 .end method
 
 .method public static Init()V
@@ -43,6 +52,10 @@
     const-string v2, "ALAS Boot: libalas.so loaded"
 
     invoke-static {v1, v2}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+
+    # show overlay toggle bubble (no-op if no overlay permission)
+    invoke-static {}, Lcom/alas/Overlay;->show()V
+
     :try_end_0
     .catch Ljava/lang/Throwable; {:try_start_0 .. :try_end_0} :catch_0
 
