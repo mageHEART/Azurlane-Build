@@ -58,6 +58,8 @@ jobs:
           done
 
       - name: Build APK
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           chmod +x merge_build.sh
           ./merge_build.sh "${{ github.event.inputs.region }}"
