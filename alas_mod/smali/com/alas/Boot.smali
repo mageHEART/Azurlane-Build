@@ -50,7 +50,7 @@
 
     if-eqz v0, :cond_0
 
-    sget-object v1, Lcom/alas/Boot;->ticker:Landroid/os/AlasTick;
+    sget-object v1, Lcom/alas/Boot;->ticker:Lcom/alas/AlasTick;
 
     if-eqz v1, :cond_0
 
@@ -103,7 +103,7 @@
 
     invoke-direct {v1}, Lcom/alas/AlasTick;-><init>()V
 
-    sput-object v1, Lcom/alas/Boot;->ticker:Landroid/os/AlasTick;
+    sput-object v1, Lcom/alas/Boot;->ticker:Lcom/alas/AlasTick;
 
     const-wide/16 v2, 0xbb8    # 3000 ms initial delay
 
