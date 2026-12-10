@@ -364,10 +364,29 @@ static bool ScanAndClick() {
 // ---- crash containment for the worker thread ----
 static sigjmp_buf g_jmp;
 static volatile sig_atomic_t g_in_risky = 0;
-static void alas_segv_handler(int) {
+static struct sigaction g_old_segv;
+static struct sigaction g_old_bus;
+
+static void alas_segv_handler(int sig) {
     if (g_in_risky) { g_in_risky = 0; siglongjmp(g_jmp, 1); }
-    signal(SIGSEGV, SIG_DFL); signal(SIGBUS, SIG_DFL);
-    raise(SIGSEGV);
+    // not in a guarded region: chain to whatever handler the game installed
+    struct sigaction* old = (sig == SIGSEGV) ? &g_old_segv : &g_old_bus;
+    if (old->sa_handler && old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN) {
+        old->sa_handler(sig);
+        return;
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void InstallAlasSignalHandlers() {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = alas_segv_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NODEFER;
+    sigaction(SIGSEGV, &sa, &g_old_segv);
+    sigaction(SIGBUS, &sa, &g_old_bus);
 }
 #define RISKY_BEGIN(name) \
     g_in_risky = 1; \
@@ -431,10 +450,13 @@ Java_com_alas_Boot_nativeTick(JNIEnv*, jclass) {
     static int click_idx = 0;
 
     if (g_phase == 0) {
-        // wait for Unity to load libil2cpp AND map global-metadata
+        // wait for Unity to load libil2cpp AND (metadata mapped or enough ticks)
+        static int wait_ticks = 0;
+        ++wait_ticks;
         if (!LibInMaps("libil2cpp.so")) return;
-        if (!LibInMaps("global-metadata.dat")) return;
-        LOGI("ALAS: il2cpp + metadata mapped, grace period starts");
+        if (!LibInMaps("global-metadata.dat") && wait_ticks < 40) return;
+        if (wait_ticks >= 40) LOGW("ALAS: metadata map not seen, proceeding on timeout (%d ticks)", wait_ticks);
+        LOGI("ALAS: il2cpp + metadata ready (waited %d ticks), grace period starts", wait_ticks);
         g_phase = 1; g_grace = 0;
         return;
     }
@@ -493,8 +515,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_alas_Boot_nativeStart(JNIEnv*, jclass) {
     g_running = true;
     ApplyConfig(ReadConfigFile());
-    signal(SIGSEGV, alas_segv_handler);
-    signal(SIGBUS, alas_segv_handler);
+    InstallAlasSignalHandlers();
     LOGI("ALAS native started (main-thread tick mode)");
 }
 
