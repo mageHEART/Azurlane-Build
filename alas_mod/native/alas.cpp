@@ -215,6 +215,14 @@ static bool InitClasses() {
         g_cache.btnCls = FindClass("UnityEngine", "UnityEngine.UI", "Button");
     }
     g_cache.txtCls = FindClass("UnityEngine.UI", "UnityEngine.UI", "Text");
+    if (!g_cache.txtCls) {
+        // fallback: TextMeshProUGUI (some builds use TMP)
+        g_cache.txtCls = FindClass("Unity.TextMeshPro", "TMPro", "TextMeshProUGUI");
+        if (g_cache.txtCls)
+            g_cache.m_get_text = p_get_method(g_cache.txtCls, "get_text", 0);
+    } else {
+        g_cache.m_get_text = p_get_method(g_cache.txtCls, "get_text", 0);
+    }
     if (!g_cache.btnCls) return false;
 
     void* objCls = FindClass("mscorlib", "UnityEngine", "Object");
@@ -350,6 +358,11 @@ static void* WorkerMain(void*) {
 
     while (g_running) {
         if (g_enabled && InitClasses()) {
+            static bool logged_ready = false;
+            if (!logged_ready) {
+                LOGI("ALAS ready: btn=%s txt=%s", "resolved", g_cache.txtCls ? "yes" : "no-text-class");
+                logged_ready = true;
+            }
             ScanAndClick();
         }
         ReloadConfigIfChanged();
