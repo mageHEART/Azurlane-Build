@@ -602,8 +602,8 @@ INJECT_ALAS() {
         SMALI_TARGET="${TARGET_DIR}/smali"
     fi
     mkdir -p "${SMALI_TARGET}/com/alas"
-    cp -f "${ALAS_DIR}/smali/com/alas/Boot.smali" "${SMALI_TARGET}/com/alas/Boot.smali"
-    echo "已注入 Boot.smali -> ${SMALI_TARGET}/com/alas/"
+    cp -f "${ALAS_DIR}/smali/com/alas/"*.smali "${SMALI_TARGET}/com/alas/"
+    echo "已注入 smali -> ${SMALI_TARGET}/com/alas/（含 Overlay）"
 
     # 3. 在 UnityPlayerActivity 构造函数里、JMBQ Main Start 之后加我们的启动
     local SMALI_FILE=$(find "${TARGET_DIR}" -type f -name "UnityPlayerActivity.smali" | head -1)
