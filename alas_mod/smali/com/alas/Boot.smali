@@ -35,6 +35,45 @@
 .method public static native nativeSetEnabled(Z)V
 .end method
 
+.method public static native nativePersistEnabled(Z)V
+.end method
+
+.method public static native nativeIsEnabled()Z
+.end method
+
+# toggle ALAS on/off (called from the JMBQ menu button); returns new state
+.method public static toggle()Z
+    .locals 2
+
+    sget-boolean v0, Lcom/alas/Boot;->alasEnabled:Z
+
+    xor-int/lit8 v0, v0, 0x1
+
+    sput-boolean v0, Lcom/alas/Boot;->alasEnabled:Z
+
+    invoke-static {v0}, Lcom/alas/Boot;->nativePersistEnabled(Z)V
+
+    return v0
+.end method
+
+# "ALAS 自动重复作战：开/关"
+.method public static statusText()Ljava/lang/String;
+    .locals 2
+
+    sget-boolean v0, Lcom/alas/Boot;->alasEnabled:Z
+
+    if-eqz v0, :cond_off
+
+    const-string v0, "ALAS 自动重复作战：开"
+
+    return-object v0
+
+    :cond_off
+    const-string v0, "ALAS 自动重复作战：关"
+
+    return-object v0
+.end method
+
 .method public static native nativeTick()V
 .end method
 
@@ -84,8 +123,13 @@
 
     invoke-static {v1, v2}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
 
-    # show overlay toggle bubble (no-op if no overlay permission)
-    invoke-static {}, Lcom/alas/Overlay;->show()V
+    # no floating bubble any more: the switch lives in the JMBQ menu
+    # (Boot.alasEnabled in native code is the single source of truth)
+    invoke-static {}, Lcom/alas/Boot;->nativeIsEnabled()Z
+
+    move-result v0
+
+    sput-boolean v0, Lcom/alas/Boot;->alasEnabled:Z
 
     # start main-thread tick loop: runs nativeTick on the SAME thread that
     # runs il2cpp_init (mandatory for this game's protection)
