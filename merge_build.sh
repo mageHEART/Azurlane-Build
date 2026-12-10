@@ -68,7 +68,7 @@ DOWNLOAD_APKEEP() {
     local FILENAME="apkeep"
 
     echo "正在下载apkeep工具..."
-    local API_RESPONSE=$(curl -s "https://api.github.com/repos/${OWNER}/${REPO}/releases/tags/1.0.0")
+    local API_RESPONSE=$(GH_API "https://api.github.com/repos/${OWNER}/${REPO}/releases/tags/1.0.0")
     local DOWNLOAD_LINK=$(echo "${API_RESPONSE}" | jq -r ".assets[] | select(.name | contains(\"${LIB_PLATFORM}\")) | .browser_download_url" | head -n 1)
     if [ -z "${DOWNLOAD_LINK}" ] || [ "${DOWNLOAD_LINK}" == "null" ]; then
         echo "无法找到Apkeep下载链接"
@@ -85,6 +85,24 @@ DOWNLOAD_APKEEP() {
     fi
 }
 
+# 带 token 认证 + 重试的 GitHub API 请求（匿名请求在 runner 上常被限流）
+GH_API() {
+    local URL="$1"
+    local TRY=0
+    local RESP=""
+    while [ $TRY -lt 5 ]; do
+        if [ -n "${GITHUB_TOKEN}" ]; then
+            RESP=$(curl -s --fail -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json" "${URL}")
+        else
+            RESP=$(curl -s --fail "${URL}")
+        fi
+        if [ -n "${RESP}" ]; then echo "${RESP}"; return 0; fi
+        TRY=$((TRY+1))
+        sleep 5
+    done
+    echo "${RESP}"
+}
+
 # 下载ApkTool
 DOWNLOAD_APKTOOL() {
     local OWNER="iBotPeaches"
@@ -99,7 +117,7 @@ DOWNLOAD_APKTOOL() {
     API_URL="https://api.github.com/repos/${OWNER}/${REPO}/releases/latest"
     fi
     
-    local API_RESPONSE=$(curl -s "${API_URL}")
+    local API_RESPONSE=$(GH_API "${API_URL}")
     local DOWNLOAD_LINK=$(echo "${API_RESPONSE}" | jq -r '.assets[] | select(.name | endswith(".jar")) | .browser_download_url' | head -n 1)
     if [ -z "${DOWNLOAD_LINK}" ] || [ "${DOWNLOAD_LINK}" == "null" ]; then
         echo "无法找到Apktool下载链接"
@@ -122,7 +140,7 @@ DOWNLOAD_MOD_MENU() {
     local FILENAME="MOD_MENU.rar"
 
     echo "正在下载MOD补丁..."
-    local API_RESPONSE=$(curl -s "https://api.github.com/repos/${OWNER}/${REPO}/releases/latest")
+    local API_RESPONSE=$(GH_API "https://api.github.com/repos/${OWNER}/${REPO}/releases/latest")
     local JMBQ_VERSION=$(echo "${API_RESPONSE}" | jq -r '.tag_name')
 
     # 修改：查找name中含有.rar的文件，而不是直接使用第一个assets
