@@ -646,7 +646,7 @@ INJECT_ALAS() {
     local MENU_FILE=$(find "${TARGET_DIR}" -type f -path "*com/android/support/Menu.smali" | head -1)
     if [ -z "${MENU_FILE}" ]; then
         echo "警告：Menu.smali 未找到，跳过菜单注入"
-    elif grep -q "Lcom/alas/MenuInject;->addTo" "${MENU_FILE}"; then
+    elif grep -q "Lcom/alas/MenuInject;->tryAdd" "${MENU_FILE}"; then
         echo "ALAS 菜单项已存在，跳过"
     else
         python3 - "${MENU_FILE}" <<'PYEOF'
@@ -659,7 +659,7 @@ if i < 0:
     print('警告：未找到 ME013 渲染调用，菜单注入跳过')
     sys.exit(0)
 j = src.find('\n', i) + 1
-ins = '    invoke-static {p1, v2}, Lcom/alas/MenuInject;->addTo(Landroid/content/Context;Landroid/widget/LinearLayout;)V\n'
+ins = '    invoke-static {p1, v2}, Lcom/alas/MenuInject;->tryAdd(Landroid/content/Context;Landroid/widget/LinearLayout;)V\n'
 io.open(path, 'w', encoding='utf-8').write(src[:j] + ins + src[j:])
 print('ALAS 菜单开关注入成功')
 PYEOF
