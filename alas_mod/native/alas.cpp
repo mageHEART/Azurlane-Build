@@ -350,14 +350,45 @@ static bool ScanAndClick() {
 
 static void* WorkerMain(void*) {
     LOGI("ALAS worker started");
-    // wait for il2cpp domain
+
+    // Phase 1: wait until Unity itself has loaded libil2cpp (never dlopen early)
     int waited = 0;
-    while (g_running && !p_domain_get() && waited < 120) {
+    while (g_running) {
+        void* p = dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+        if (p) break;
+        if (++waited > 300) { LOGE("libil2cpp never appeared, exit"); return nullptr; }
+        sleep(1);
+    }
+    // resolve all il2cpp symbols from the game's own loaded copy
+    void* h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_LAZY); // no-op ref if already loaded
+    if (h) {
+        p_domain_get = (il2cpp_domain_get_t)dlsym(h, "il2cpp_domain_get");
+        p_thread_attach = (il2cpp_thread_attach_t)dlsym(h, "il2cpp_thread_attach");
+        p_domain_get_assemblies = (il2cpp_domain_get_assemblies_t)dlsym(h, "il2cpp_domain_get_assemblies");
+        p_assembly_get_image = (il2cpp_assembly_get_image_t)dlsym(h, "il2cpp_assembly_get_image");
+        p_image_get_name = (il2cpp_image_get_name_t)dlsym(h, "il2cpp_image_get_name");
+        p_class_from_name = (il2cpp_class_from_name_t)dlsym(h, "il2cpp_class_from_name");
+        p_class_get_name = (il2cpp_class_get_name_t)dlsym(h, "il2cpp_class_get_name");
+        p_get_method = (il2cpp_class_get_method_from_name_t)dlsym(h, "il2cpp_class_get_method_from_name");
+        p_runtime_invoke = (il2cpp_runtime_invoke_t)dlsym(h, "il2cpp_runtime_invoke");
+        p_string_new = (il2cpp_string_new_t)dlsym(h, "il2cpp_string_new");
+        p_class_get_type = (il2cpp_class_get_type_t)dlsym(h, "il2cpp_class_get_type");
+        p_type_get_object = (il2cpp_type_get_object_t)dlsym(h, "il2cpp_type_get_object");
+    }
+    if (!p_domain_get || !p_runtime_invoke) { LOGE("il2cpp symbols missing, exit"); return nullptr; }
+    LOGI("ALAS il2cpp symbols resolved");
+
+    // Phase 2: wait until the runtime is actually initialized (domain != null)
+    waited = 0;
+    while (g_running && !p_domain_get() && waited < 300) {
         sleep(1); waited++;
     }
     if (!p_domain_get()) { LOGE("il2cpp domain not ready, exit"); return nullptr; }
+    LOGI("ALAS il2cpp domain ready, attaching");
 
-    p_thread_attach(p_domain_get());
+    // Phase 3: attach and verify we can talk to the runtime
+    if (!p_thread_attach(p_domain_get())) { LOGE("thread attach failed, exit"); return nullptr; }
+    LOGI("ALAS attached to il2cpp domain");
 
     while (g_running) {
         if (g_enabled && InitClasses()) {
@@ -426,24 +457,11 @@ void alas_start() {
     pthread_detach(tid);
 }
 
-// resolve il2cpp exports on load
+// resolve il2cpp exports on load — DEFERRED: must not dlopen libil2cpp before
+// Unity initializes it (early dlopen + thread_attach on an uninitialized
+// runtime corrupts the stack and crash-loops the game)
 __attribute__((constructor))
 static void alas_on_load() {
-    void* h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_GLOBAL);
-    if (!h) { LOGE("dlopen libil2cpp.so failed"); return; }
-    p_domain_get = (il2cpp_domain_get_t)dlsym(h, "il2cpp_domain_get");
-    p_thread_attach = (il2cpp_thread_attach_t)dlsym(h, "il2cpp_thread_attach");
-    p_domain_get_assemblies = (il2cpp_domain_get_assemblies_t)dlsym(h, "il2cpp_domain_get_assemblies");
-    p_assembly_get_image = (il2cpp_assembly_get_image_t)dlsym(h, "il2cpp_assembly_get_image");
-    p_image_get_name = (il2cpp_image_get_name_t)dlsym(h, "il2cpp_image_get_name");
-    p_class_from_name = (il2cpp_class_from_name_t)dlsym(h, "il2cpp_class_from_name");
-    p_class_get_name = (il2cpp_class_get_name_t)dlsym(h, "il2cpp_class_get_name");
-    p_get_method = (il2cpp_class_get_method_from_name_t)dlsym(h, "il2cpp_class_get_method_from_name");
-    p_runtime_invoke = (il2cpp_runtime_invoke_t)dlsym(h, "il2cpp_runtime_invoke");
-    p_string_new = (il2cpp_string_new_t)dlsym(h, "il2cpp_string_new");
-    p_class_get_type = (il2cpp_class_get_type_t)dlsym(h, "il2cpp_class_get_type");
-    p_type_get_object = (il2cpp_type_get_object_t)dlsym(h, "il2cpp_type_get_object");
-    LOGI("ALAS lib loaded, il2cpp resolved");
-    // auto-start worker thread so no smali-side call is needed
+    LOGI("ALAS lib loaded (il2cpp resolution deferred to worker)");
     alas_start();
 }
