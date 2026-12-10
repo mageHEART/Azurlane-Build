@@ -16,7 +16,7 @@
 
 # virtual methods
 .method public run()V
-    .locals 0
+    .locals 3
 
     # any Throwable here must not kill the main thread
     :try_start_0
