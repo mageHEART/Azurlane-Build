@@ -67,7 +67,7 @@ struct Config {
     bool enabled = true;
     bool debug = false;
     long interval_ms = 700;
-    std::vector<std::string> texts{"再次出击", "确认", "继续"};
+    std::vector<std::string> texts{"再次前往", "再次出击", "确认", "继续"};
 } g_cfg;
 
 static std::string ReadConfigFile() {
@@ -92,7 +92,7 @@ static std::string ReadConfigFile() {
 
 static void ApplyConfig(const std::string& raw) {
     if (raw.empty()) return;
-    // lines: enabled=1 ; interval=700 ; texts=再次出击|确认|继续
+    // lines: enabled=1 ; interval=700 ; texts=再次前往|再次出击|确认|继续
     size_t pos = 0;
     while (pos < raw.size()) {
         size_t eol = raw.find('\n', pos);
@@ -126,8 +126,31 @@ static void ApplyConfig(const std::string& raw) {
          (int)g_cfg.enabled, g_cfg.interval_ms, g_cfg.texts.size());
 }
 
-static void ReloadConfigIfChanged() {
-    static time_t last_mtime = 0;
+// persist current settings back to the config file (used by the in-menu toggle)
+static const char* kConfigPath = "/sdcard/Android/data/com.bilibili.azurlane/files/alas_config.txt";
+
+static void WriteConfigFile() {
+    std::string s;
+    s += "enabled=";
+    s += (g_cfg.enabled ? "1" : "0");
+    s += "\ndebug=";
+    s += (g_cfg.debug ? "1" : "0");
+    char num[64];
+    snprintf(num, sizeof(num), "\ninterval=%ld\ntexts=", g_cfg.interval_ms);
+    s += num;
+    for (size_t i = 0; i < g_cfg.texts.size(); i++) {
+        if (i) s += "|";
+        s += g_cfg.texts[i];
+    }
+    s += "\n";
+    FILE* f = fopen(kConfigPath, "wb");
+    if (!f) { LOGE("cannot write config %s", kConfigPath); return; }
+    fwrite(s.data(), 1, s.size(), f);
+    fclose(f);
+    LOGI("config persisted (enabled=%d)", (int)g_cfg.enabled);
+}
+
+static void ReloadConfigIfChanged() {    static time_t last_mtime = 0;
     struct stat st;
     const char* p = "/sdcard/Android/data/com.bilibili.azurlane/files/alas_config.txt";
     if (stat(p, &st) == 0 && st.st_mtime != last_mtime) {
@@ -526,7 +549,21 @@ Java_com_alas_Boot_nativeStop(JNIEnv*, jclass) {
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_alas_Boot_nativeSetEnabled(JNIEnv*, jclass, jboolean en) {
-    g_enabled = en;
+    g_cfg.enabled = (en != 0);
+    g_enabled = (en != 0);
+    LOGI("ALAS enabled set to %d", (int)g_cfg.enabled);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_alas_Boot_nativePersistEnabled(JNIEnv*, jclass, jboolean en) {
+    g_cfg.enabled = (en != 0);
+    g_enabled = (en != 0);
+    WriteConfigFile();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_alas_Boot_nativeIsEnabled(JNIEnv*, jclass) {
+    return (g_cfg.enabled ? JNI_TRUE : JNI_FALSE);
 }
 
 // plain C entry for non-JNI startup fallback
