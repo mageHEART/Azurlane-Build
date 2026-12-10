@@ -13,6 +13,8 @@
 #include <atomic>
 #include <sys/stat.h>
 #include <ctime>
+#include <csetjmp>
+#include <csignal>
 
 #define LOG_TAG "ALAS"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -348,8 +350,31 @@ static bool ScanAndClick() {
     return false;
 }
 
+// ---- crash containment for the worker thread ----
+static sigjmp_buf g_jmp;
+static volatile sig_atomic_t g_in_risky = 0;
+static void alas_segv_handler(int) {
+    if (g_in_risky) { g_in_risky = 0; siglongjmp(g_jmp, 1); }
+    signal(SIGSEGV, SIG_DFL); signal(SIGBUS, SIG_DFL);
+    raise(SIGSEGV);
+}
+#define RISKY_BEGIN(name) \
+    g_in_risky = 1; \
+    bool crashed_##name = false; \
+    if (sigsetjmp(g_jmp, 1) == 0) {
+#define RISKY_END(name) \
+    } else { crashed_##name = true; } \
+    g_in_risky = 0;
+#define RISKY_CRASHED(name) crashed_##name
+#define RISKY_LOG_CRASH(name) LOGE("ALAS crash caught in " name ", aborting operation")
+
 static void* WorkerMain(void*) {
     LOGI("ALAS worker started");
+
+    // crash containment: any SIGSEGV/SIGBUS in this thread is caught, logged,
+    // and kills only the worker - the game keeps running
+    signal(SIGSEGV, alas_segv_handler);
+    signal(SIGBUS, alas_segv_handler);
 
     // Phase 1: wait until Unity itself has loaded libil2cpp (never dlopen early).
     // dlsym(RTLD_DEFAULT) fails when Unity loads libil2cpp without RTLD_GLOBAL,
@@ -370,7 +395,8 @@ static void* WorkerMain(void*) {
         sleep(1);
     }
     LOGI("ALAS detected libil2cpp loaded, resolving symbols");
-    // resolve all il2cpp symbols from the game's own loaded copy
+    // resolve all il2cpp symbols from the game's own loaded copy (guarded)
+    RISKY_BEGIN(symres)
     void* h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_LAZY); // no-op ref if already loaded
     if (h) {
         p_domain_get = (il2cpp_domain_get_t)dlsym(h, "il2cpp_domain_get");
@@ -386,19 +412,32 @@ static void* WorkerMain(void*) {
         p_class_get_type = (il2cpp_class_get_type_t)dlsym(h, "il2cpp_class_get_type");
         p_type_get_object = (il2cpp_type_get_object_t)dlsym(h, "il2cpp_type_get_object");
     }
+    RISKY_END(symres)
+    if (crashed_symres) { LOGE("dlopen/dlsym crashed, exit"); return nullptr; }
     if (!p_domain_get || !p_runtime_invoke) { LOGE("il2cpp symbols missing, exit"); return nullptr; }
     LOGI("ALAS il2cpp symbols resolved");
 
     // Phase 2: wait until the runtime is actually initialized (domain != null)
     waited = 0;
-    while (g_running && !p_domain_get() && waited < 300) {
+    bool domain_ok = false;
+    while (g_running && waited < 300) {
+        void* dom = nullptr;
+        RISKY_BEGIN(domain_get)
+        dom = p_domain_get();
+        RISKY_END(domain_get)
+        if (RISKY_CRASHED(domain_get)) { LOGE("domain_get crashed - protection may be hostile, exit"); return nullptr; }
+        if (dom) { domain_ok = true; break; }
         sleep(1); waited++;
     }
-    if (!p_domain_get()) { LOGE("il2cpp domain not ready, exit"); return nullptr; }
+    if (!domain_ok) { LOGE("il2cpp domain not ready, exit"); return nullptr; }
     LOGI("ALAS il2cpp domain ready, attaching");
 
     // Phase 3: attach and verify we can talk to the runtime
-    if (!p_thread_attach(p_domain_get())) { LOGE("thread attach failed, exit"); return nullptr; }
+    void* att = nullptr;
+    RISKY_BEGIN(attach)
+    att = p_thread_attach(p_domain_get());
+    RISKY_END(attach)
+    if (RISKY_CRASHED(attach) || !att) { LOGE("thread attach failed/crashed, exit"); return nullptr; }
     LOGI("ALAS attached to il2cpp domain");
 
     while (g_running) {
@@ -423,7 +462,12 @@ static void* WorkerMain(void*) {
                 usleep(8000000);
                 continue;
             }
-            if (ScanAndClick()) {
+            bool clicked = false;
+            RISKY_BEGIN(scan)
+            clicked = ScanAndClick();
+            RISKY_END(scan)
+            if (RISKY_CRASHED(scan)) RISKY_LOG_CRASH("ScanAndClick");
+            if (!RISKY_CRASHED(scan) && clicked) {
                 click_times[click_idx] = now_s;
                 click_idx = (click_idx + 1) % 64;
             }
