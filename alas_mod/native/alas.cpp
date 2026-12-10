@@ -351,14 +351,25 @@ static bool ScanAndClick() {
 static void* WorkerMain(void*) {
     LOGI("ALAS worker started");
 
-    // Phase 1: wait until Unity itself has loaded libil2cpp (never dlopen early)
+    // Phase 1: wait until Unity itself has loaded libil2cpp (never dlopen early).
+    // dlsym(RTLD_DEFAULT) fails when Unity loads libil2cpp without RTLD_GLOBAL,
+    // so poll /proc/self/maps instead.
     int waited = 0;
+    bool il2cpp_loaded = false;
     while (g_running) {
-        void* p = dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
-        if (p) break;
+        FILE* f = fopen("/proc/self/maps", "r");
+        if (f) {
+            char line[512];
+            while (fgets(line, sizeof(line), f)) {
+                if (strstr(line, "libil2cpp.so")) { il2cpp_loaded = true; break; }
+            }
+            fclose(f);
+        }
+        if (il2cpp_loaded) break;
         if (++waited > 300) { LOGE("libil2cpp never appeared, exit"); return nullptr; }
         sleep(1);
     }
+    LOGI("ALAS detected libil2cpp loaded, resolving symbols");
     // resolve all il2cpp symbols from the game's own loaded copy
     void* h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_LAZY); // no-op ref if already loaded
     if (h) {
