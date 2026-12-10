@@ -63,6 +63,8 @@ jobs:
           done
       # 步骤5：执行构建流程
       - name: Build APK
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           chmod +x merge_build.sh
           ./merge_build.sh "${{ github.event.inputs.server_name }}" "${{ github.event.inputs.download_url }}"
